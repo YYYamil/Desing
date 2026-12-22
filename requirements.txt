@@ -1,1 +1,5 @@
 waitress>=2.1
+numpy>=1.24
+fonttools>=4.40
+shapely>=2.0
+mapbox-earcut>=1.0

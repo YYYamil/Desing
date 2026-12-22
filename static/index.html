@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Generador de Llaveros</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23c45a3b'/%3E%3Ctext x='32' y='43' font-family='Arial,sans-serif' font-size='26' font-weight='700' text-anchor='middle' fill='white'%3E3D%3C/text%3E%3C/svg%3E" />
+<style>
+__FONT_FACES__
+</style>
+<link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+<div class="app-shell">
+  <aside class="sidebar" aria-label="Menú principal">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">3D</div>
+      <div>
+        <div class="brand-name">Taller 3D</div>
+        <div class="brand-tag">Diseños personalizados</div>
+      </div>
+    </div>
+
+    <nav class="nav" aria-label="Herramientas">
+      <div class="nav-label">Herramientas</div>
+      <button type="button" class="nav-item active" data-view="keychain" id="navKeychain" aria-current="page">
+        <span class="nav-ico" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3 20 3"/><path d="m16 7 2.5 2.5"/><path d="m13 10 2 2"/></svg>
+        </span>
+        <span>Llaveros con nombre</span>
+      </button>
+      <button type="button" class="nav-item" data-view="design" id="navDesign">
+        <span class="nav-ico" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 3 7.5 12 12l9-4.5L12 3Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></svg>
+        </span>
+        <span>Nombres con base</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <p>Los listados se guardan solo en este navegador.</p>
+      <p>Verifica las licencias de las fuentes antes de redistribuir los diseños.</p>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- ===================== Llaveros con nombre ===================== -->
+    <section class="view page" id="view-keychain">
+      <header>
+        <div>
+          <h1>Generador de llaveros</h1>
+          <div class="sub">Elige una fuente, previsualiza el nombre y genera STL con OpenSCAD. El listado se guarda en este navegador.</div>
+        </div>
+      </header>
+
+      <div class="grid">
+        <div class="card">
+          <h2>Configuración</h2>
+
+          <div class="field">
+            <label for="nameInput">Nombre a previsualizar / generar</label>
+            <input id="nameInput" type="text" value="Yamil" placeholder="Escribe un nombre..." />
+          </div>
+
+          <div class="field">
+            <label>Alturas (mm, medidas desde Z=0)</label>
+            <div class="row">
+              <div>
+                <label for="baseHeightInput">Base + anillo</label>
+                <input id="baseHeightInput" type="number" min="0.5" max="20" step="0.1" value="2" />
+              </div>
+              <div>
+                <label for="nameHeightInput">Nombre (Z total)</label>
+                <input id="nameHeightInput" type="number" min="0.5" max="60" step="0.1" value="3" />
+              </div>
+            </div>
+            <div class="small" id="heightInfo">El texto se extruye: Nombre - Base = 1.0 mm</div>
+          </div>
+
+          <div class="field">
+            <label for="textScaleInput">Tamaño proporcional del texto (X/Y)</label>
+            <input id="textScaleInput" type="number" min="0.3" max="3" step="0.05" value="1" />
+            <div class="small">1 = tamaño actual; 1.2 = 20% más grande; 0.8 = 20% más pequeño.</div>
+          </div>
+
+          <div class="field">
+            <label for="separationInput">Separación extra entre letras (mm)</label>
+            <input id="separationInput" type="number" min="0" max="5" step="0.1" value="0.6" />
+            <div class="small">Añade una folga fija entre caracteres. La base sigue el contorno de las letras.</div>
+          </div>
+
+          <div class="field">
+            <label>Fuente (el desplegable muestra la tipografía)</label>
+            <div class="font-select" id="fontSelect">
+              <button type="button" class="font-select-trigger" id="fontTrigger" aria-haspopup="listbox" aria-expanded="false">
+                <span class="label" id="fontTriggerLabel">Selecciona una fuente...</span>
+                <span class="chev">▼</span>
+              </button>
+              <div class="font-options" id="fontOptions" role="listbox"></div>
+            </div>
+            <div class="small" id="fontMeta">Fuentes cargadas desde <code>fonts/</code></div>
+          </div>
+
+          <div class="field">
+            <label for="namesEditor">Nombres del listado (se guardan en este navegador, uno por línea)</label>
+            <textarea id="namesEditor" rows="6" spellcheck="false"></textarea>
+            <div class="row" style="margin-top:8px;">
+              <button class="btn-secondary" type="button" id="btnSaveNames">Guardar listado</button>
+              <span class="small" id="namesInfo" style="flex:2;"></span>
+            </div>
+          </div>
+
+          <div class="actions">
+            <button class="btn-primary" id="btnGenerateOne">Generar STL (este nombre)</button>
+            <button class="btn-secondary" id="btnGenerateAll">Generar todos (listado)</button>
+          </div>
+
+          <div class="status" id="status">Listo.</div>
+        </div>
+
+        <div class="card">
+          <h2>Previsualización 2D (base gris / nombre rojo)</h2>
+          <div class="preview-box">
+            <svg id="preview2d" viewBox="0 0 900 180" width="100%" height="100%" role="img" aria-label="Previsualización 2D del llavero"></svg>
+          </div>
+          <div class="preview-sub">
+            <span id="previewFontName">Fuente: (por defecto del modelo)</span>
+            <span id="previewSpacing">Separación: 0.6 mm</span>
+          </div>
+          <div class="preview-note">
+            Tipografía, separación y contorno de la base en una sola vista. El nombre rojo queda encima en la impresión 3D.
+          </div>
+        </div>
+      </div>
+
+      <div class="card results-card" id="resultsCard">
+        <h2 id="resultsTitle">Resultados</h2>
+        <div id="resultsBody"></div>
+      </div>
+    </section>
+
+    <!-- ===================== Nombres con base ===================== -->
+    <section class="view page" id="view-design" hidden>
+      <header>
+        <div>
+          <h1>Nombres con base</h1>
+          <div class="sub">Elige fuente y base, revisa cada nombre (altura y posición Y) y genera STL combinados. El listado se guarda en este navegador.</div>
+        </div>
+      </header>
+
+      <div id="designUnavailable" class="status err" style="display:none;"></div>
+
+      <div class="grid" id="designWorkspace">
+        <div class="card">
+          <h2>Configuración</h2>
+
+          <div class="field">
+            <label>Fuente (el desplegable muestra la tipografía)</label>
+            <div class="font-select" id="designFontSelect">
+              <button type="button" class="font-select-trigger" id="designFontTrigger" aria-haspopup="listbox" aria-expanded="false">
+                <span class="label" id="designFontTriggerLabel">Cargando fuentes...</span>
+                <span class="chev">▼</span>
+              </button>
+              <div class="font-options" id="designFontOptions" role="listbox"></div>
+            </div>
+            <div class="small" id="designFontMeta">Fuentes cargadas desde <code>design_assets/fonts</code></div>
+          </div>
+
+          <div class="field">
+            <label>Base (vista previa)</label>
+            <div class="base-grid" id="designBaseGrid"></div>
+            <div class="small" id="designBaseMeta">Selecciona una base</div>
+          </div>
+
+          <div class="field">
+            <label>Parámetros globales</label>
+            <div class="params-grid">
+              <div>
+                <label for="designDefaultAltura">Altura por defecto (mm)</label>
+                <input id="designDefaultAltura" type="number" min="5" max="60" step="0.1" value="35" />
+              </div>
+              <div>
+                <label for="designDefaultOffsetY">Posición Y por defecto (mm)</label>
+                <input id="designDefaultOffsetY" type="number" min="-50" max="50" step="0.1" value="-18.7" />
+              </div>
+              <div>
+                <label for="designEspesorNombre">Espesor del nombre (mm)</label>
+                <input id="designEspesorNombre" type="number" min="0.5" max="20" step="0.1" value="4.3" />
+              </div>
+              <div>
+                <label for="designEspesorBase">Espesor de la base (mm)</label>
+                <input id="designEspesorBase" type="number" min="0.5" max="20" step="0.1" value="3.5" />
+              </div>
+              <div>
+                <label for="designDiametro">Diámetro de referencia (mm)</label>
+                <input id="designDiametro" type="number" min="20" max="200" step="1" value="80" />
+              </div>
+              <div>
+                <label for="designCurvas">Calidad de curvas</label>
+                <input id="designCurvas" type="number" min="6" max="48" step="1" value="18" />
+              </div>
+            </div>
+            <div class="small">La altura y la posición Y se ajustan por nombre en el panel de revisión. Los valores por defecto se usan al agregar nombres nuevos o al restablecer un nombre.</div>
+          </div>
+
+          <div class="field">
+            <label for="designNamesEditor">Nombres del listado (se guardan en este navegador, uno por línea)</label>
+            <textarea id="designNamesEditor" rows="6" spellcheck="false" placeholder="Juan&#10;María"></textarea>
+            <div class="names-tools">
+              <button class="btn-secondary btn-compact" type="button" id="designBtnSaveNames">Guardar listado</button>
+              <button class="btn-secondary btn-compact" type="button" id="designBtnImport">Importar .txt</button>
+              <input type="file" id="designImportFile" accept=".txt,text/plain" hidden />
+              <span class="small names-info" id="designNamesInfo" style="margin-top:0;"></span>
+            </div>
+          </div>
+
+          <div class="small">La reparación automática de STL (algoritmo de Windows) queda pendiente para una futura versión; los STL se generan sin ese paso.</div>
+        </div>
+
+        <div class="card">
+          <h2>Revisión de nombres</h2>
+
+          <div class="review-nav">
+            <button class="btn-secondary btn-compact" type="button" id="designBtnPrev">‹ Anterior</button>
+            <div class="review-counter" id="designReviewCounter">Sin nombres</div>
+            <button class="btn-secondary btn-compact" type="button" id="designBtnNext">Siguiente ›</button>
+          </div>
+
+          <div class="design-preview-box">
+            <svg id="designPreviewSvg" viewBox="0 0 220 220" role="img" aria-label="Vista previa del nombre sobre la base"></svg>
+          </div>
+          <div class="preview-sub">
+            <span id="designPreviewInfo">Sin nombres para previsualizar.</span>
+          </div>
+          <div class="preview-legend">
+            <span><i class="legend-dot" style="background:#005ac8;"></i>Posición Y</span>
+            <span><i class="legend-dot" style="background:#008c00;"></i>Altura</span>
+            <span><i class="legend-dot" style="background:#ff0000;"></i>Nombre actual</span>
+          </div>
+
+          <div class="review-controls">
+            <div class="adjust-block">
+              <div class="adjust-head">
+                <label for="designOffsetYNumber">Posición Y de este nombre</label>
+                <span class="num-wrap">
+                  <input id="designOffsetYNumber" type="number" min="-50" max="50" step="0.1" value="-18.7" />
+                  <span class="unit">mm</span>
+                </span>
+              </div>
+              <input id="designOffsetYRange" type="range" min="-50" max="50" step="0.1" value="-18.7" aria-label="Posición Y de este nombre" />
+            </div>
+
+            <div class="adjust-block">
+              <div class="adjust-head">
+                <label for="designAlturaNumber">Altura de este nombre</label>
+                <span class="num-wrap">
+                  <input id="designAlturaNumber" type="number" min="5" max="60" step="0.1" value="35" />
+                  <span class="unit">mm</span>
+                </span>
+              </div>
+              <input id="designAlturaRange" type="range" min="5" max="60" step="0.1" value="35" aria-label="Altura de este nombre" />
+            </div>
+          </div>
+
+          <div class="review-status-row">
+            <span class="badge" id="designReviewBadge">Pendiente de revisión</span>
+            <button class="btn-secondary btn-compact" type="button" id="designBtnResetAdjust">Usar valores globales</button>
+            <button class="btn-secondary btn-compact" type="button" id="designBtnMarkReviewed">Marcar revisado</button>
+          </div>
+
+          <div class="actions" style="margin-top:12px;">
+            <button class="btn-primary" id="designBtnGenerate" type="button" disabled>Generar STLs</button>
+          </div>
+          <div class="status" id="designStatus">Cargando recursos...</div>
+        </div>
+      </div>
+
+      <div class="card results-card" id="designResultsCard">
+        <h2 id="designResultsTitle">Resultados</h2>
+        <div id="designResultsBody"></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+const FONTS = __FONTS_JSON__;
+</script>
+<script src="/static/keychain.js"></script>
+<script src="/static/design.js"></script>
+</body>
+</html>

@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 r"""
-Aplicación web (WSGI) para generar llaveros STL personalizados.
+Aplicación web (WSGI) para generar llaveros y nombres con base en STL.
 
-- Interfaz web con previsualización 2D, fuentes de fonts/ y listado local (localStorage).
+- Interfaz web con dos herramientas: "Llaveros con nombre" y "Nombres con base".
 - Trabajos asíncronos con progreso y descarga individual / ZIP.
-- Sin dependencias externas obligatorias (waitress es opcional para servidor).
+- La herramienta de llaveros usa OpenSCAD; "Nombres con base" usa design.py
+  (numpy, fontTools, shapely y mapbox-earcut) y no requiere OpenSCAD.
+- Sin dependencias externas obligatorias para los llaveros (waitress es opcional).
 """
 
 from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -27,9 +30,20 @@ from urllib.parse import quote, unquote, urlparse
 
 import core
 
+try:  # La herramienta de nombres con base es opcional para no romper los llaveros.
+    import design  # type: ignore
+    DESIGN_IMPORT_ERROR: str | None = None
+except Exception as _design_exc:  # pragma: no cover - depende del entorno
+    design = None  # type: ignore
+    DESIGN_IMPORT_ERROR = str(_design_exc)
+
 BASE = Path(__file__).resolve().parent
 SCAD_PATH = BASE / "porta_chaves_personalizavel_v6.scad"
 FONTS_DIR = BASE / "fonts"
+STATIC_DIR = BASE / "static"
+DESIGN_ASSETS_DIR = BASE / "design_assets"
+DESIGN_FONTS_DIR = DESIGN_ASSETS_DIR / "fonts"
+DESIGN_PREVIEWS_DIR = DESIGN_ASSETS_DIR / "previews"
 JOBS_DIR = Path(os.environ.get("LLAVERO_JOBS_DIR", str(Path(tempfile.gettempdir()) / "llavero_jobs")))
 JOB_TTL_SECONDS = int(os.environ.get("LLAVERO_JOB_TTL", "3600"))
 MAX_WORKERS = max(1, int(os.environ.get("LLAVERO_MAX_WORKERS", "1")))
@@ -50,6 +64,20 @@ DEFAULT_SETTINGS = {
 }
 
 ALLOWED_SYMBOLS = {"Nenhum", "Coracao", "Estrela", "Flor"}
+
+STATIC_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+}
+FONT_TYPES = {
+    ".otf": "font/otf",
+    ".ttf": "font/ttf",
+    ".ttc": "font/collection",
+    ".otc": "font/collection",
+}
 
 
 # --------------------------- validación --------------------------- #
@@ -92,8 +120,24 @@ def _number(payload: dict, key: str, default: float, lo: float, hi: float) -> fl
         num = float(value)
     except (TypeError, ValueError):
         raise ValidationError(f"El valor de '{key}' no es numérico.")
-    if not (lo <= num <= hi):
+    if not math.isfinite(num) or not (lo <= num <= hi):
         raise ValidationError(f"'{key}' debe estar entre {lo} y {hi}.")
+    return num
+
+
+def _bounded_value(value, label: str, lo: float, hi: float, *, integer: bool = False):
+    if value is None:
+        raise ValidationError(f"Falta el valor de '{label}'.")
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        raise ValidationError(f"El valor de '{label}' no es numérico.")
+    if not math.isfinite(num) or not (lo <= num <= hi):
+        raise ValidationError(f"'{label}' debe estar entre {lo:g} y {hi:g}.")
+    if integer:
+        if int(num) != num:
+            raise ValidationError(f"'{label}' debe ser un número entero.")
+        return int(num)
     return num
 
 
@@ -133,6 +177,79 @@ def parse_settings(payload: dict) -> dict:
     }
 
 
+def parse_design_settings(payload: dict, names: list[str]) -> tuple[dict, dict, Path]:
+    """Valida fuente, base, parámetros globales y ajustes por nombre."""
+    if design is None or not design.available():
+        raise ValidationError("La herramienta 'Nombres con base' no está disponible en este servidor.")
+
+    font_file = payload.get("font")
+    base_file = payload.get("base")
+    try:
+        font_path = design.resolve_font(font_file)
+        design.resolve_base(base_file)
+    except ValueError as e:
+        raise ValidationError(str(e))
+
+    defaults = design.DEFAULT_SETTINGS
+    limits = design.LIMITS
+
+    def val(key: str, *, integer: bool = False):
+        raw = payload.get(key, defaults[key])
+        if raw is None or raw == "":
+            raw = defaults[key]
+        lo, hi = limits[key]
+        return _bounded_value(raw, key, lo, hi, integer=integer)
+
+    settings = {
+        "font": font_file,
+        "base": base_file,
+        "altura": val("altura"),
+        "offset_y": val("offset_y"),
+        "espesor_nombre": val("espesor_nombre"),
+        "espesor_base": val("espesor_base"),
+        "diametro": val("diametro"),
+        "curvas": val("curvas", integer=True),
+    }
+
+    adjustments_raw = payload.get("adjustments")
+    if adjustments_raw is None:
+        adjustments_raw = {}
+    if not isinstance(adjustments_raw, dict):
+        raise ValidationError("Los ajustes por nombre son inválidos.")
+    adjustments: dict[str, dict[str, float]] = {}
+    for name in names:
+        raw = adjustments_raw.get(name)
+        if raw is None:
+            raw = {}
+        if not isinstance(raw, dict):
+            raise ValidationError(f"Ajuste inválido para '{name}'.")
+        adj: dict[str, float] = {}
+        for key in ("altura", "offset_y"):
+            value = raw.get(key, settings[key])
+            if value is None or value == "":
+                value = settings[key]
+            lo, hi = limits[key]
+            adj[key] = _bounded_value(value, f"{key} de '{name}'", lo, hi)
+        adjustments[name] = adj
+
+    reviewed_raw = payload.get("reviewed")
+    if not isinstance(reviewed_raw, list) or any(not isinstance(x, str) for x in reviewed_raw):
+        raise ValidationError("La lista de nombres revisados es inválida.")
+    reviewed = {x.strip() for x in reviewed_raw if x.strip()}
+    pending = [n for n in names if n not in reviewed]
+    if pending:
+        raise ValidationError(
+            "Debes revisar todos los nombres antes de generar los STL. Pendientes: " + ", ".join(pending)
+        )
+
+    try:
+        design.validate_glyphs(names, font_path)
+    except ValueError as e:
+        raise ValidationError(str(e))
+
+    return settings, adjustments, font_path
+
+
 # --------------------------- trabajos --------------------------- #
 
 @dataclass
@@ -144,6 +261,9 @@ class Job:
     settings: dict
     font_file: str | None
     dir: Path
+    kind: str = "keychain"
+    base_file: str | None = None
+    adjustments: dict = field(default_factory=dict)
     status: str = "queued"
     completed: int = 0
     current: str | None = None
@@ -167,6 +287,8 @@ class Job:
         ok_count = sum(1 for r in self.results if r["ok"])
         return {
             "id": self.id,
+            "kind": self.kind,
+            "base": self.base_file,
             "status": self.status,
             "total": self.total,
             "completed": self.completed,
@@ -201,7 +323,16 @@ class JobManager:
         with self._lock:
             self._cleanup_locked()
 
-    def create(self, names: list[str], settings: dict, font_file: str | None) -> Job:
+    def create(
+        self,
+        names: list[str],
+        settings: dict,
+        font_file: str | None,
+        *,
+        kind: str = "keychain",
+        base_file: str | None = None,
+        adjustments: dict | None = None,
+    ) -> Job:
         self.cleanup()
         job_id = uuid.uuid4().hex
         job_dir = JOBS_DIR / job_id
@@ -214,6 +345,9 @@ class JobManager:
             settings=settings,
             font_file=font_file,
             dir=job_dir,
+            kind=kind,
+            base_file=base_file,
+            adjustments=adjustments or {},
         )
         with self._lock:
             self._jobs[job_id] = job
@@ -232,612 +366,158 @@ class JobManager:
             for k, v in changes.items():
                 setattr(job, k, v)
 
+    def _append_result(self, job_id: str, result: dict, completed: int) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job:
+                job.results.append(result)
+                job.completed = completed
+
     def _run_job(self, job_id: str) -> None:
         job = self.get(job_id)
         if not job:
             return
         self._set(job_id, status="running")
         try:
-            openscad = core.find_openscad()
-            if not openscad:
-                raise RuntimeError("OpenSCAD no está instalado o no se encontró en el PATH.")
-            if not SCAD_PATH.is_file():
-                raise RuntimeError("No se encontró el archivo .scad del modelo.")
-
-            try:
-                font_path, font_param = core.resolve_font_choice(job.font_file, FONTS_DIR)
-            except ValueError as e:
-                raise RuntimeError(str(e))
-
-            reg = core.FontRegistration()
-            if font_path:
-                reg.add(font_path)
-
-            used_names: set[str] = set()
-            try:
-                for idx, name in enumerate(job.names):
-                    self._set(job_id, current=name)
-                    base = core.safe_filename(name)
-                    filename = base + ".stl"
-                    n = 2
-                    while filename.lower() in used_names:
-                        filename = f"{base}_{n}.stl"
-                        n += 1
-                    used_names.add(filename.lower())
-
-                    out_path = job.dir / filename
-                    ok, err, size = core.generate_to_path(
-                        openscad,
-                        SCAD_PATH,
-                        out_path,
-                        name,
-                        font=font_param,
-                        font_path=font_path,
-                        size=job.settings.get("size"),
-                        symbol=job.settings.get("symbol"),
-                        text_scale=job.settings.get("text_scale"),
-                        spacing=job.settings.get("spacing"),
-                        separation_mm=job.settings.get("separation_mm"),
-                        base_height=job.settings.get("base_height"),
-                        name_height=job.settings.get("name_height"),
-                        timeout=OPENSCAD_TIMEOUT,
-                    )
-                    with self._lock:
-                        j = self._jobs.get(job_id)
-                        if j:
-                            j.results.append(
-                                {"name": name, "filename": filename, "ok": ok, "size": size, "error": err}
-                            )
-                            j.completed = idx + 1
-            finally:
-                reg.remove_all()
-
+            if job.kind == "design":
+                self._run_design_job(job_id)
+            else:
+                self._run_keychain_job(job_id)
             self._set(job_id, status="done", current=None)
         except Exception as e:
             self._set(job_id, status="error", current=None, error=str(e))
             traceback.print_exc()
 
+    def _run_keychain_job(self, job_id: str) -> None:
+        job = self.get(job_id)
+        if not job:
+            return
+        openscad = core.find_openscad()
+        if not openscad:
+            raise RuntimeError("OpenSCAD no está instalado o no se encontró en el PATH.")
+        if not SCAD_PATH.is_file():
+            raise RuntimeError("No se encontró el archivo .scad del modelo.")
+
+        try:
+            font_path, font_param = core.resolve_font_choice(job.font_file, FONTS_DIR)
+        except ValueError as e:
+            raise RuntimeError(str(e))
+
+        reg = core.FontRegistration()
+        if font_path:
+            reg.add(font_path)
+
+        used_names: set[str] = set()
+        try:
+            for idx, name in enumerate(job.names):
+                self._set(job_id, current=name)
+                base = core.safe_filename(name)
+                filename = base + ".stl"
+                n = 2
+                while filename.lower() in used_names:
+                    filename = f"{base}_{n}.stl"
+                    n += 1
+                used_names.add(filename.lower())
+
+                out_path = job.dir / filename
+                ok, err, size = core.generate_to_path(
+                    openscad,
+                    SCAD_PATH,
+                    out_path,
+                    name,
+                    font=font_param,
+                    font_path=font_path,
+                    size=job.settings.get("size"),
+                    symbol=job.settings.get("symbol"),
+                    text_scale=job.settings.get("text_scale"),
+                    spacing=job.settings.get("spacing"),
+                    separation_mm=job.settings.get("separation_mm"),
+                    base_height=job.settings.get("base_height"),
+                    name_height=job.settings.get("name_height"),
+                    timeout=OPENSCAD_TIMEOUT,
+                )
+                self._append_result(
+                    job_id,
+                    {"name": name, "filename": filename, "ok": ok, "size": size, "error": err},
+                    idx + 1,
+                )
+        finally:
+            reg.remove_all()
+
+    def _run_design_job(self, job_id: str) -> None:
+        job = self.get(job_id)
+        if not job:
+            return
+        if design is None or not design.available():
+            raise RuntimeError("La herramienta 'Nombres con base' no está disponible en este servidor.")
+
+        base_path = design.resolve_base(job.base_file)
+        font_path = design.resolve_font(job.font_file)
+        settings = job.settings
+
+        base_tris, centro = design.load_base(
+            base_path,
+            settings["espesor_base"],
+            settings["diametro"],
+        )
+        font = design.load_font(font_path)
+        try:
+            used_names: set[str] = set()
+            for idx, name in enumerate(job.names):
+                self._set(job_id, current=name)
+                adj = job.adjustments.get(name) or {}
+                altura = float(adj.get("altura", settings["altura"]))
+                offset_y = float(adj.get("offset_y", settings["offset_y"]))
+
+                filename = design.output_filename(name, job.base_file)
+                if filename.lower() in used_names:
+                    suffix = 2
+                    while True:
+                        candidate = design.output_filename(name, job.base_file, suffix)
+                        if candidate.lower() not in used_names:
+                            filename = candidate
+                            break
+                        suffix += 1
+                used_names.add(filename.lower())
+
+                out_path = job.dir / filename
+                ok = True
+                err = ""
+                size = 0
+                try:
+                    size = design.generate_name_stl(
+                        name,
+                        font,
+                        base_tris,
+                        centro,
+                        altura,
+                        offset_y,
+                        settings["espesor_nombre"],
+                        settings["curvas"],
+                        out_path,
+                    )
+                except Exception as e:
+                    ok = False
+                    err = str(e) or type(e).__name__
+                    try:
+                        out_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    traceback.print_exc()
+
+                self._append_result(
+                    job_id,
+                    {"name": name, "filename": filename, "ok": ok, "size": size, "error": err},
+                    idx + 1,
+                )
+        finally:
+            font.close()
+
 
 JOBS = JobManager()
 
 
-# --------------------------- HTML --------------------------- #
-
-HTML_TEMPLATE = r"""<!doctype html>
-<html lang="es">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Generador de Llaveros</title>
-<style>
-__FONT_FACES__
-:root {
-  --bg: #f6f3ef;
-  --panel: #fffdfb;
-  --ink: #2b2522;
-  --muted: #6f6762;
-  --accent: #c45a3b;
-  --line: #e6ddd8;
-  --ok: #2f7a4f;
-  --err: #b23a3a;
-}
-* { box-sizing: border-box; }
-body {
-  margin: 0;
-  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
-  color: var(--ink);
-  background:
-    radial-gradient(1200px 500px at 10% -10%, #f0e2db 0%, transparent 70%),
-    radial-gradient(900px 400px at 100% 0%, #efe9e2 0%, transparent 70%),
-    var(--bg);
-  min-height: 100vh;
-}
-.wrap { max-width: 1100px; margin: 28px auto; padding: 0 20px 40px; }
-header { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
-h1 { margin: 0; font-size: 28px; font-weight: 700; letter-spacing: 0.2px; }
-.sub { color: var(--muted); margin-top: 6px; font-size: 14px; }
-.grid { display: grid; grid-template-columns: 420px 1fr; gap: 20px; }
-@media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
-.card {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  padding: 18px;
-  box-shadow: 0 6px 18px rgba(50, 35, 25, 0.04);
-}
-.card h2 { margin: 0 0 14px 0; font-size: 15px; color: #4a413d; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; }
-label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; font-weight: 600; }
-input[type="text"], input[type="number"] {
-  width: 100%; padding: 12px 14px; border-radius: 10px; border: 1px solid #d9cdc7;
-  background: #fff; font-size: 16px; color: var(--ink); outline: none;
-}
-input[type="text"]:focus, input[type="number"]:focus { border-color: #d19a88; box-shadow: 0 0 0 3px #f6e6e1; }
-textarea {
-  width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid #d9cdc7;
-  background: #fff; font-size: 13px; color: var(--ink); outline: none; resize: vertical;
-  font-family: Consolas, "SF Mono", monospace; line-height: 1.45;
-}
-textarea:focus { border-color: #d19a88; box-shadow: 0 0 0 3px #f6e6e1; }
-.field { margin-bottom: 16px; }
-.font-select { position: relative; }
-.font-select-trigger {
-  width: 100%; padding: 12px 14px; border-radius: 10px; border: 1px solid #d9cdc7;
-  background: #fff; font-size: 18px; color: var(--ink); cursor: pointer;
-  display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 48px;
-}
-.font-select-trigger:focus { outline: none; border-color: #d19a88; box-shadow: 0 0 0 3px #f6e6e1; }
-.font-select-trigger .chev { color: var(--muted); font-size: 12px; font-family: system-ui, sans-serif; flex-shrink: 0; }
-.font-select-trigger .label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.font-select.open .font-select-trigger { border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-color: #d19a88; }
-.font-options {
-  display: none; position: absolute; top: 100%; left: 0; right: 0; background: #fff;
-  border: 1px solid #d19a88; border-top: none; border-bottom-left-radius: 10px; border-bottom-right-radius: 10px;
-  max-height: 340px; overflow-y: auto; z-index: 20; box-shadow: 0 10px 24px rgba(40,30,25,0.10);
-}
-.font-select.open .font-options { display: block; }
-.font-option { padding: 12px 14px; cursor: pointer; border-bottom: 1px solid #f2ece9; display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
-.font-option:last-child { border-bottom: none; }
-.font-option:hover { background: #fbf3f0; }
-.font-option.selected { background: #f7ece8; }
-.font-option .sample { font-size: 22px; color: #2f2825; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
-.font-option .meta { font-size: 11px; color: #8a807a; font-family: "Segoe UI", system-ui, sans-serif; flex-shrink: 0; text-align: right; }
-.font-option .meta span { display: block; }
-.preview-box { border: 1px solid var(--line); border-radius: 12px; background: linear-gradient(180deg, #fff 0%, #fbf7f5 100%); min-height: 180px; display: flex; align-items: center; justify-content: center; padding: 14px; position: relative; overflow: hidden; }
-.preview-sub { font-size: 12px; color: #8a7f79; display: flex; justify-content: space-between; gap: 10px; font-family: "Segoe UI", system-ui, sans-serif; margin-top: 8px; }
-.preview-note { margin-top: 10px; font-size: 12px; color: var(--muted); }
-.actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
-button, .btn-link {
-  border: none; border-radius: 10px; padding: 12px 18px; font-size: 14px; font-weight: 700;
-  cursor: pointer; font-family: "Segoe UI", system-ui, sans-serif; text-decoration: none; display: inline-block;
-}
-.btn-primary { background: var(--accent); color: #fff; }
-.btn-primary:hover { background: #b24e31; }
-.btn-secondary { background: #efe7e3; color: #4a3f3a; }
-.btn-secondary:hover { background: #e6dbd6; }
-.btn-link { background: #2f7a4f; color: #fff; }
-.btn-link:hover { background: #276743; }
-button:disabled { opacity: 0.6; cursor: wait; }
-.status { margin-top: 14px; padding: 12px 14px; border-radius: 10px; font-size: 13px; background: #f7f3f1; border: 1px solid #ece4e0; min-height: 44px; white-space: pre-wrap; font-family: Consolas, "SF Mono", monospace; color: #4a4441; }
-.status.ok { border-color: #cfe3d7; background: #f2f8f5; color: #285f41; }
-.status.err { border-color: #efcfcf; background: #fbf4f4; color: #8a2f2f; }
-.small { font-size: 12px; color: var(--muted); margin-top: 8px; }
-.row { display: flex; gap: 10px; align-items: center; }
-.row > * { flex: 1; }
-.results-list { display: flex; flex-direction: column; gap: 8px; }
-.result-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fff; font-size: 13px; }
-.result-item .name { font-weight: 700; }
-.result-item .meta { color: var(--muted); font-size: 12px; }
-.result-item .error { color: var(--err); font-size: 12px; }
-.result-item a { padding: 8px 12px; font-size: 12px; }
-.results-card { margin-top: 20px; display: none; }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header>
-    <div>
-      <h1>Generador de llaveros</h1>
-      <div class="sub">Elige una fuente, previsualiza el nombre y genera STL con OpenSCAD. El listado se guarda en este navegador.</div>
-    </div>
-  </header>
-
-  <div class="grid">
-    <div class="card">
-      <h2>Configuración</h2>
-
-      <div class="field">
-        <label for="nameInput">Nombre a previsualizar / generar</label>
-        <input id="nameInput" type="text" value="Yamil" placeholder="Escribe un nombre..." />
-      </div>
-
-      <div class="field">
-        <label>Alturas (mm, medidas desde Z=0)</label>
-        <div class="row">
-          <div>
-            <label for="baseHeightInput">Base + anillo</label>
-            <input id="baseHeightInput" type="number" min="0.5" max="20" step="0.1" value="2" />
-          </div>
-          <div>
-            <label for="nameHeightInput">Nombre (Z total)</label>
-            <input id="nameHeightInput" type="number" min="0.5" max="60" step="0.1" value="3" />
-          </div>
-        </div>
-        <div class="small" id="heightInfo">El texto se extruye: Nombre - Base = 1.0 mm</div>
-      </div>
-
-      <div class="field">
-        <label for="textScaleInput">Tamaño proporcional del texto (X/Y)</label>
-        <input id="textScaleInput" type="number" min="0.3" max="3" step="0.05" value="1" />
-        <div class="small">1 = tamaño actual; 1.2 = 20% más grande; 0.8 = 20% más pequeño.</div>
-      </div>
-
-      <div class="field">
-        <label for="separationInput">Separación extra entre letras (mm)</label>
-        <input id="separationInput" type="number" min="0" max="5" step="0.1" value="0.6" />
-        <div class="small">Añade una folga fija entre caracteres. La base sigue el contorno de las letras.</div>
-      </div>
-
-      <div class="field">
-        <label>Fuente (el desplegable muestra la tipografía)</label>
-        <div class="font-select" id="fontSelect">
-          <button type="button" class="font-select-trigger" id="fontTrigger" aria-haspopup="listbox" aria-expanded="false">
-            <span class="label" id="fontTriggerLabel">Selecciona una fuente...</span>
-            <span class="chev">▼</span>
-          </button>
-          <div class="font-options" id="fontOptions" role="listbox"></div>
-        </div>
-        <div class="small" id="fontMeta">Fuentes cargadas desde <code>fonts/</code></div>
-      </div>
-
-      <div class="field">
-        <label for="namesEditor">Nombres del listado (se guardan en este navegador, uno por línea)</label>
-        <textarea id="namesEditor" rows="6" spellcheck="false"></textarea>
-        <div class="row" style="margin-top:8px;">
-          <button class="btn-secondary" type="button" id="btnSaveNames">Guardar listado</button>
-          <span class="small" id="namesInfo" style="flex:2;"></span>
-        </div>
-      </div>
-
-      <div class="actions">
-        <button class="btn-primary" id="btnGenerateOne">Generar STL (este nombre)</button>
-        <button class="btn-secondary" id="btnGenerateAll">Generar todos (listado)</button>
-      </div>
-
-      <div class="status" id="status">Listo.</div>
-    </div>
-
-    <div class="card">
-      <h2>Previsualización 2D (base gris / nombre rojo)</h2>
-      <div class="preview-box">
-        <svg id="preview2d" viewBox="0 0 900 180" width="100%" height="100%" role="img" aria-label="Previsualización 2D del llavero"></svg>
-      </div>
-      <div class="preview-sub">
-        <span id="previewFontName">Fuente: (por defecto del modelo)</span>
-        <span id="previewSpacing">Separación: 0.6 mm</span>
-      </div>
-      <div class="preview-note">
-        Tipografía, separación y contorno de la base en una sola vista. El nombre rojo queda encima en la impresión 3D.
-      </div>
-    </div>
-  </div>
-
-  <div class="card results-card" id="resultsCard">
-    <h2 id="resultsTitle">Resultados</h2>
-    <div id="resultsBody"></div>
-  </div>
-</div>
-
-<script>
-const FONTS = __FONTS_JSON__;
-const STORAGE_NAMES = 'llavero.names.v1';
-let NAMES = [];
-let selectedFont = null;
-let currentJobId = null;
-let pollTimer = null;
-
-const nameInput = document.getElementById('nameInput');
-const baseHeightInput = document.getElementById('baseHeightInput');
-const nameHeightInput = document.getElementById('nameHeightInput');
-const textScaleInput = document.getElementById('textScaleInput');
-const separationInput = document.getElementById('separationInput');
-const heightInfo = document.getElementById('heightInfo');
-const previewFontName = document.getElementById('previewFontName');
-const previewSpacing = document.getElementById('previewSpacing');
-const fontSelect = document.getElementById('fontSelect');
-const fontTrigger = document.getElementById('fontTrigger');
-const fontTriggerLabel = document.getElementById('fontTriggerLabel');
-const fontOptions = document.getElementById('fontOptions');
-const statusEl = document.getElementById('status');
-const namesInfo = document.getElementById('namesInfo');
-const namesEditor = document.getElementById('namesEditor');
-const btnSaveNames = document.getElementById('btnSaveNames');
-const btnGenerateOne = document.getElementById('btnGenerateOne');
-const btnGenerateAll = document.getElementById('btnGenerateAll');
-const resultsCard = document.getElementById('resultsCard');
-const resultsBody = document.getElementById('resultsBody');
-const resultsTitle = document.getElementById('resultsTitle');
-
-function escapeHtml(s) {
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
-}
-
-function setStatus(msg, kind) {
-  statusEl.textContent = msg;
-  statusEl.className = 'status' + (kind ? ' ' + kind : '');
-}
-
-function setBusy(busy) {
-  btnGenerateOne.disabled = busy;
-  btnGenerateAll.disabled = busy;
-  btnSaveNames.disabled = busy;
-}
-
-function currentName() { return nameInput.value.trim() || 'Nombre'; }
-
-function currentHeights() {
-  const base = parseFloat(baseHeightInput.value);
-  const nameTop = parseFloat(nameHeightInput.value);
-  return { base: Number.isFinite(base) ? base : 2, name: Number.isFinite(nameTop) ? nameTop : 3 };
-}
-function currentTextScale() {
-  const scale = parseFloat(textScaleInput.value);
-  return Number.isFinite(scale) && scale > 0 ? scale : 1;
-}
-function currentSeparation() {
-  const s = parseFloat(separationInput.value);
-  return Number.isFinite(s) && s >= 0 ? s : 0.6;
-}
-
-function parseNames(text) {
-  const seen = new Set();
-  const out = [];
-  for (const raw of text.split(/\r?\n/)) {
-    const name = raw.trim();
-    if (!name || seen.has(name)) continue;
-    seen.add(name);
-    out.push(name);
-  }
-  return out;
-}
-
-function loadNamesFromStorage() {
-  try {
-    const arr = JSON.parse(localStorage.getItem(STORAGE_NAMES) || '[]');
-    return Array.isArray(arr) ? arr.map(String).map(s => s.trim()).filter(Boolean) : [];
-  } catch (e) { return []; }
-}
-
-function refreshNamesUI() {
-  namesInfo.textContent = NAMES.length ? (NAMES.length + ' nombre(s)') : 'Listado vacío.';
-  namesEditor.value = NAMES.join('\n');
-}
-
-function saveNamesToStorage() {
-  NAMES = parseNames(namesEditor.value);
-  try { localStorage.setItem(STORAGE_NAMES, JSON.stringify(NAMES)); } catch (e) {}
-  refreshNamesUI();
-}
-
-btnSaveNames.addEventListener('click', () => {
-  saveNamesToStorage();
-  setStatus('Listado guardado en este navegador (' + NAMES.length + ' nombre(s)).', 'ok');
-});
-
-function updateHeightInfo() {
-  const h = currentHeights();
-  const diff = (h.name - h.base).toFixed(1);
-  if (!(h.name > h.base)) {
-    heightInfo.textContent = 'La altura del nombre debe ser mayor que la de la base.';
-    heightInfo.style.color = '#b23a3a';
-    return null;
-  }
-  heightInfo.style.color = '';
-  heightInfo.textContent = 'El texto se extruye: Nombre - Base = ' + diff + ' mm';
-  return diff;
-}
-
-function update2DPreview() {
-  const svg = document.getElementById('preview2d');
-  if (!svg) return;
-  const name = escapeHtml(currentName());
-  const scale = currentTextScale();
-  const sep = currentSeparation();
-  const pxPerMm = 4;
-  const fontSize = 17 * scale * pxPerMm;
-  const letterSpacing = sep * pxPerMm;
-  const strokeWidth = 2 * 2.2 * pxPerMm;
-  const family = selectedFont ? selectedFont.cssFamily + ', sans-serif' : 'Georgia, serif';
-  const approxW = Math.max(1, currentName().length * fontSize * 0.68 + Math.max(0, currentName().length - 1) * letterSpacing + 60);
-  const k = Math.min(1, 820 / approxW);
-  const common = 'font-family="' + family + '" font-size="' + fontSize + '" letter-spacing="' + letterSpacing + '" dominant-baseline="central"';
-  svg.innerHTML = ''
-    + '<g transform="translate(70,90) scale(' + k + ')">'
-    +   '<circle cx="-8" cy="0" r="19.2" fill="#9b9b9b" />'
-    +   '<rect x="-8" y="-12" width="22" height="24" rx="10" fill="#9b9b9b" />'
-    +   '<circle cx="-8" cy="0" r="8.4" fill="#fffdfb" />'
-    +   '<text x="0" y="0" ' + common + ' fill="#9b9b9b" stroke="#9b9b9b" stroke-width="' + strokeWidth + '" stroke-linejoin="round" paint-order="stroke">' + name + '</text>'
-    +   '<text x="0" y="0" ' + common + ' fill="#d64545">' + name + '</text>'
-    + '</g>';
-}
-
-function updatePreview() {
-  updateHeightInfo();
-  update2DPreview();
-  previewSpacing.textContent = 'Separación: ' + currentSeparation().toFixed(1) + ' mm';
-  if (selectedFont) {
-    fontTriggerLabel.style.fontFamily = JSON.stringify(selectedFont.cssFamily) + ', sans-serif';
-    fontTriggerLabel.textContent = selectedFont.family;
-    previewFontName.textContent = 'Fuente: ' + selectedFont.file + ' (' + selectedFont.param + ')';
-  } else {
-    fontTriggerLabel.style.fontFamily = '';
-    fontTriggerLabel.textContent = 'Selecciona una fuente...';
-    previewFontName.textContent = 'Fuente: (por defecto del modelo)';
-  }
-}
-
-function buildFontOptions() {
-  fontOptions.innerHTML = '';
-  const def = document.createElement('div');
-  def.className = 'font-option' + (selectedFont === null ? ' selected' : '');
-  def.setAttribute('role', 'option');
-  def.innerHTML = '<div class="sample" style="font-family: Georgia, serif; font-style: italic;">' + escapeHtml(currentName()) + '</div>'
-    + '<div class="meta"><span>Por defecto</span><span>Z003 Medium Italic</span></div>';
-  def.addEventListener('click', () => {
-    selectedFont = null;
-    closeDropdown();
-    buildFontOptions();
-    updatePreview();
-  });
-  fontOptions.appendChild(def);
-
-  for (const f of FONTS) {
-    const opt = document.createElement('div');
-    opt.className = 'font-option' + (selectedFont && selectedFont.file === f.file ? ' selected' : '');
-    opt.setAttribute('role', 'option');
-    const sample = document.createElement('div');
-    sample.className = 'sample';
-    sample.style.fontFamily = JSON.stringify(f.cssFamily) + ', sans-serif';
-    sample.textContent = currentName();
-    const meta = document.createElement('div');
-    meta.className = 'meta';
-    meta.innerHTML = '<span>' + escapeHtml(f.family) + '</span><span>' + escapeHtml(f.style) + '</span>';
-    opt.appendChild(sample);
-    opt.appendChild(meta);
-    opt.addEventListener('click', () => {
-      selectedFont = f;
-      closeDropdown();
-      buildFontOptions();
-      updatePreview();
-      if (document.fonts && document.fonts.load) {
-        document.fonts.load('40px ' + JSON.stringify(f.cssFamily)).then(update2DPreview).catch(() => {});
-      }
-    });
-    fontOptions.appendChild(opt);
-  }
-}
-
-function openDropdown() {
-  fontSelect.classList.add('open');
-  fontTrigger.setAttribute('aria-expanded', 'true');
-  buildFontOptions();
-}
-function closeDropdown() {
-  fontSelect.classList.remove('open');
-  fontTrigger.setAttribute('aria-expanded', 'false');
-}
-function toggleDropdown() {
-  if (fontSelect.classList.contains('open')) closeDropdown(); else openDropdown();
-}
-fontTrigger.addEventListener('click', (e) => { e.preventDefault(); toggleDropdown(); });
-document.addEventListener('click', (e) => { if (!fontSelect.contains(e.target)) closeDropdown(); });
-
-nameInput.addEventListener('input', () => {
-  updatePreview();
-  if (fontSelect.classList.contains('open')) buildFontOptions();
-});
-baseHeightInput.addEventListener('input', updatePreview);
-nameHeightInput.addEventListener('input', updatePreview);
-textScaleInput.addEventListener('input', updatePreview);
-separationInput.addEventListener('input', updatePreview);
-
-async function postJson(url, payload) {
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || ('Error HTTP ' + res.status));
-  return data;
-}
-async function getJson(url) {
-  const res = await fetch(url, { cache: 'no-store' });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || ('Error HTTP ' + res.status));
-  return data;
-}
-
-function settingsPayload() {
-  const h = currentHeights();
-  return {
-    base_height: h.base,
-    name_height: h.name,
-    text_scale: currentTextScale(),
-    separation_mm: currentSeparation()
-  };
-}
-
-function renderJob(job) {
-  let text = '';
-  if (job.status === 'queued') text = 'En cola...';
-  else if (job.status === 'running') text = 'Generando ' + job.completed + '/' + job.total + (job.current ? ' — ' + job.current : '');
-  else if (job.status === 'done') text = 'Terminado: ' + (job.ok_count || 0) + '/' + job.total + ' STL generados.';
-  else text = 'Error: ' + (job.error || 'desconocido');
-  setStatus(text, job.status === 'error' ? 'err' : (job.status === 'done' ? 'ok' : null));
-
-  resultsCard.style.display = 'block';
-  let html = '';
-  if (job.zip_url) {
-    html += '<div class="actions" style="margin:0 0 12px 0;"><a class="btn-link" href="' + job.zip_url + '">Descargar todos (ZIP)</a></div>';
-  }
-  html += '<div class="results-list">';
-  for (const r of job.results) {
-    const sizeKb = r.ok ? (r.size / 1024).toFixed(1) + ' KB' : '';
-    html += '<div class="result-item">';
-    html += '<div><div class="name">' + escapeHtml(r.name) + '</div>';
-    if (r.ok) html += '<div class="meta">' + escapeHtml(r.filename) + ' · ' + sizeKb + '</div>';
-    else html += '<div class="error">' + escapeHtml(r.error || 'Error') + '</div>';
-    html += '</div>';
-    if (r.ok) html += '<a class="btn-link" href="' + r.download_url + '">Descargar STL</a>';
-    html += '</div>';
-  }
-  if (!job.results.length) html += '<div class="small">Aún no hay archivos generados.</div>';
-  html += '</div>';
-  resultsBody.innerHTML = html;
-}
-
-function pollJob() {
-  if (!currentJobId) return;
-  clearTimeout(pollTimer);
-  pollTimer = setTimeout(async () => {
-    const id = currentJobId;
-    try {
-      const job = await getJson('/api/jobs/' + encodeURIComponent(id));
-      if (id !== currentJobId) return;
-      renderJob(job);
-      if (job.status === 'done' || job.status === 'error') { setBusy(false); return; }
-      pollJob();
-    } catch (e) {
-      setStatus('Error consultando el trabajo: ' + e.message, 'err');
-      setBusy(false);
-    }
-  }, 900);
-}
-
-async function startJob(names) {
-  if (!names.length) { setStatus('No hay nombres para generar.', 'err'); return; }
-  const h = currentHeights();
-  if (!(h.name > h.base)) { setStatus('La altura del nombre debe ser mayor que la de la base.', 'err'); return; }
-  setBusy(true);
-  currentJobId = null;
-  clearTimeout(pollTimer);
-  resultsCard.style.display = 'none';
-  resultsBody.innerHTML = '';
-  setStatus('Creando trabajo...', null);
-  try {
-    const payload = Object.assign({ names: names, font: selectedFont ? selectedFont.file : null }, settingsPayload());
-    const job = await postJson('/api/jobs', payload);
-    currentJobId = job.id;
-    renderJob(job);
-    pollJob();
-  } catch (e) {
-    setStatus('Error: ' + e.message, 'err');
-    setBusy(false);
-  }
-}
-
-btnGenerateOne.addEventListener('click', () => {
-  const name = nameInput.value.trim();
-  if (!name) { setStatus('Escribe un nombre primero.', 'err'); return; }
-  startJob([name]);
-});
-btnGenerateAll.addEventListener('click', () => {
-  NAMES = parseNames(namesEditor.value);
-  if (!NAMES.length) { setStatus('El listado está vacío.', 'err'); return; }
-  startJob(NAMES);
-});
-
-NAMES = loadNamesFromStorage();
-if (!NAMES.length) NAMES = [];
-refreshNamesUI();
-if (NAMES.length) nameInput.value = NAMES[0];
-buildFontOptions();
-updatePreview();
-</script>
-</body>
-</html>
-"""
-
+# --------------------------- HTML / assets --------------------------- #
 
 def build_font_faces(fonts: list[dict]) -> str:
     lines = []
@@ -849,12 +529,32 @@ def build_font_faces(fonts: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def build_design_font_faces() -> str:
+    if design is None:
+        return ""
+    try:
+        meta = design.get_meta()
+    except Exception:
+        return ""
+    lines = []
+    for f in meta.get("fonts", []):
+        lines.append(
+            f'@font-face {{ font-family: "{f["cssFamily"]}"; src: url("{f["url"]}"); font-display: swap; }}'
+        )
+    return "\n".join(lines)
+
+
 def html_page() -> str:
     fonts = core.list_fonts(FONTS_DIR)
     fonts_json = json.dumps(fonts, ensure_ascii=False).replace("</", "<\\/")
+    template = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    faces = build_font_faces(fonts)
+    design_faces = build_design_font_faces()
+    if design_faces:
+        faces = faces + "\n" + design_faces
     return (
-        HTML_TEMPLATE
-        .replace("__FONT_FACES__", build_font_faces(fonts))
+        template
+        .replace("__FONT_FACES__", faces)
         .replace("__FONTS_JSON__", fonts_json)
     )
 
@@ -871,6 +571,8 @@ def _respond(start_response, status: int, body: bytes | str, content_type: str, 
         ("X-Content-Type-Options", "nosniff"),
     ]
     if extra_headers:
+        extra_keys = {k.lower() for k, _ in extra_headers}
+        headers = [(k, v) for k, v in headers if k.lower() not in extra_keys]
         headers.extend(extra_headers)
     start_response(f"{status} {HTTPStatus(status).phrase}", headers)
     return [body]
@@ -905,6 +607,36 @@ def _content_disposition(filename: str) -> str:
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"
 
 
+def _serve_dir_file(
+    start_response,
+    base_dir: Path,
+    rel_name: str,
+    content_types: dict[str, str],
+    cache_control: str,
+):
+    if not rel_name or "/" in rel_name or "\\" in rel_name or ".." in rel_name or "\x00" in rel_name:
+        return _respond(start_response, 403, "Forbidden", "text/plain; charset=utf-8")
+    base = base_dir.resolve()
+    file_path = (base / rel_name).resolve()
+    try:
+        file_path.relative_to(base)
+    except ValueError:
+        return _respond(start_response, 403, "Forbidden", "text/plain; charset=utf-8")
+    if not file_path.is_file():
+        return _respond(start_response, 404, "Not found", "text/plain; charset=utf-8")
+    ext = file_path.suffix.lower()
+    ctype = content_types.get(ext)
+    if not ctype:
+        return _respond(start_response, 403, "Forbidden", "text/plain; charset=utf-8")
+    return _respond(
+        start_response,
+        200,
+        file_path.read_bytes(),
+        ctype,
+        [("Cache-Control", cache_control)],
+    )
+
+
 # --------------------------- WSGI app --------------------------- #
 
 def application(environ, start_response):
@@ -915,33 +647,81 @@ def application(environ, start_response):
         if method == "GET" and path in ("/", "/index.html"):
             return _respond(start_response, 200, html_page(), "text/html; charset=utf-8")
 
+        # ---- static frontend ----
+        if method == "GET" and path.startswith("/static/"):
+            rel = path[len("/static/"):]
+            return _serve_dir_file(start_response, STATIC_DIR, rel, STATIC_TYPES, "public, max-age=300")
+
         # ---- health ----
         if method == "GET" and path == "/api/health":
-            return _json_response(start_response, 200, {"ok": True, "openscad": bool(core.find_openscad())})
+            return _json_response(
+                start_response,
+                200,
+                {
+                    "ok": True,
+                    "openscad": bool(core.find_openscad()),
+                    "design": bool(design is not None and design.available()),
+                },
+            )
 
-        # ---- fonts list ----
+        # ---- keychain fonts list ----
         if method == "GET" and path == "/api/fonts":
             return _json_response(start_response, 200, {"fonts": core.list_fonts(FONTS_DIR)})
 
-        # ---- font files ----
+        # ---- keychain font files ----
         if method == "GET" and path.startswith("/fonts/"):
             name = path[len("/fonts/"):]
-            if not name or "/" in name or "\\" in name or ".." in name:
-                return _respond(start_response, 403, "Forbidden", "text/plain; charset=utf-8")
-            file_path = (FONTS_DIR / name).resolve()
-            try:
-                file_path.relative_to(FONTS_DIR.resolve())
-            except ValueError:
-                return _respond(start_response, 403, "Forbidden", "text/plain; charset=utf-8")
-            if not file_path.is_file():
-                return _respond(start_response, 404, "Not found", "text/plain; charset=utf-8")
-            ext = file_path.suffix.lower()
-            ctype = "font/otf" if ext == ".otf" else ("font/ttf" if ext == ".ttf" else "application/octet-stream")
-            data = file_path.read_bytes()
-            headers = [("Cache-Control", "public, max-age=86400")]
-            return _respond(start_response, 200, data, ctype, headers)
+            return _serve_dir_file(start_response, FONTS_DIR, name, FONT_TYPES, "public, max-age=86400")
 
-        # ---- create job ----
+        # ---- design metadata ----
+        if method == "GET" and path == "/api/design/meta":
+            if design is None:
+                return _json_response(
+                    start_response,
+                    200,
+                    {
+                        "available": False,
+                        "error": "La herramienta 'Nombres con base' no está disponible: "
+                        + (DESIGN_IMPORT_ERROR or "faltan dependencias."),
+                    },
+                )
+            try:
+                meta = design.get_meta()
+            except Exception as e:
+                traceback.print_exc()
+                return _json_response(
+                    start_response,
+                    200,
+                    {"available": False, "error": f"No se pudieron cargar los recursos: {e}"},
+                )
+            if not meta.get("available"):
+                return _json_response(
+                    start_response,
+                    200,
+                    {
+                        "available": False,
+                        "error": "No se encontraron fuentes o bases en design_assets.",
+                    },
+                )
+            return _json_response(start_response, 200, meta)
+
+        # ---- design assets: fonts ----
+        if method == "GET" and path.startswith("/design-assets/fonts/"):
+            name = path[len("/design-assets/fonts/"):]
+            return _serve_dir_file(start_response, DESIGN_FONTS_DIR, name, FONT_TYPES, "public, max-age=86400")
+
+        # ---- design assets: base previews ----
+        if method == "GET" and path.startswith("/design-assets/previews/"):
+            name = path[len("/design-assets/previews/"):]
+            return _serve_dir_file(
+                start_response,
+                DESIGN_PREVIEWS_DIR,
+                name,
+                {".png": "image/png"},
+                "public, max-age=86400",
+            )
+
+        # ---- create keychain job ----
         if method == "POST" and path == "/api/jobs":
             payload = _read_json(environ)
             names = parse_names(payload.get("names"))
@@ -958,7 +738,28 @@ def application(environ, start_response):
             job = JOBS.create(names, settings, font_file)
             return _json_response(start_response, 201, job.public())
 
-        # ---- job status ----
+        # ---- create design job ----
+        if method == "POST" and path == "/api/design/jobs":
+            if design is None or not design.available():
+                return _json_response(
+                    start_response,
+                    503,
+                    {"error": "La herramienta 'Nombres con base' no está disponible en este servidor."},
+                )
+            payload = _read_json(environ)
+            names = parse_names(payload.get("names"))
+            settings, adjustments, _font_path = parse_design_settings(payload, names)
+            job = JOBS.create(
+                names,
+                settings,
+                settings["font"],
+                kind="design",
+                base_file=settings["base"],
+                adjustments=adjustments,
+            )
+            return _json_response(start_response, 201, job.public())
+
+        # ---- job status / downloads ----
         if method == "GET" and path.startswith("/api/jobs/"):
             rest = path[len("/api/jobs/"):]
             parts = rest.split("/")
@@ -985,7 +786,8 @@ def application(environ, start_response):
                             continue
                         if fp.is_file():
                             zf.write(fp, arcname=r["filename"])
-                zip_name = f"llaveros_{job.id[:8]}.zip"
+                prefix = "nombres_con_base" if job.kind == "design" else "llaveros"
+                zip_name = f"{prefix}_{job.id[:8]}.zip"
                 return _respond(
                     start_response, 200, buf.getvalue(), "application/zip",
                     [("Content-Disposition", _content_disposition(zip_name))],

@@ -6,5 +6,7 @@ venv/
 jobs/
 output/
 *.stl
+!design_assets/bases/*.stl
 *.zip
 .env
+GeneradorNombresConBase/
